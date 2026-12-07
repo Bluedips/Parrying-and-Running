@@ -19,10 +19,11 @@ const PARRY_TIME := 0.35
 const PARRY_CUE_BURST_TIME := 0.18
 const ATTACK_MARK_TIME := 1.45
 const JUMP_CUE_TIME := 0.30
-const PARRY_RECOVERY := 0.39
 const PARRY_IMPACT_TIME := 0.27
 const COMBO_BEAT := 1.0
-const POST_COMBO_GAP := 1.0
+const POST_COMBO_GAP := 1.5
+const STANDARD_ENEMY_GAP := 1.0
+const POST_DODGE_GAP := 0.40
 const ENEMY_BODY_GAP := 40.0
 const LAUNCH_TIME := 0.58
 const STAR_TIME := 0.36
@@ -73,6 +74,7 @@ const PALETTE := {
 }
 
 enum Phase { READY, RUNNING, CAUGHT }
+enum Encounter { REST, DODGE, SINGLE, DOUBLE, TRIPLE }
 
 var phase := Phase.READY
 var threats: Array[Dictionary] = []
@@ -87,7 +89,7 @@ var scroll := 0.0
 var smoke_gap := START_GAP
 var clock := 0.0
 var spawn_in := 0.0
-var wave := 0
+var encounter_bag: Array[int] = []
 var boss_at := BOSS_INTERVAL
 var boss_hp := 0
 var boss_misses := 0
@@ -98,7 +100,6 @@ var boss_hit_left := 0.0
 var boss_clear_left := 0.0
 var parry_left := 0.0
 var parry_target: Dictionary = {}
-var recovery_left := 0.0
 var flash_left := 0.0
 var parry_impact_at := Vector2.ZERO
 var feedback_left := 0.0
@@ -106,15 +107,103 @@ var feedback := ""
 var feedback_color := Color.WHITE
 var best := 0
 var parries := 0
+var cue_audio := AudioStreamPlayer.new()
+var impact_audio := AudioStreamPlayer.new()
+var music_audio := AudioStreamPlayer.new()
 var standing_hero := HERO.slice(0, HERO.size() - 3) + [
 	".....ol..ol.......", ".....ol..ol.......", ".....occ.occ......",
 ]
 
 
 func _ready() -> void:
+	music_audio.stream = _make_background_music()
+	music_audio.volume_db = -19.0
+	add_child(music_audio)
+	cue_audio.stream = _make_combat_sound(false)
+	cue_audio.volume_db = -9.0
+	add_child(cue_audio)
+	impact_audio.stream = _make_combat_sound(true)
+	impact_audio.volume_db = -6.0
+	add_child(impact_audio)
 	var save := ConfigFile.new()
 	if save.load(SAVE_PATH) == OK:
 		best = int(save.get_value("records", "distance", 0))
+
+
+func _make_background_music() -> AudioStreamWAV:
+	const SAMPLE_RATE := 22050
+	const STEP_FRAMES := 5512
+	const MELODY := [
+		69, 72, 76, 74, 0, 72, 71, 67, 69, 0, 72, 77, 76, 72, 69, 0,
+		65, 69, 74, 72, 69, 0, 67, 70, 71, 74, 0, 77, 74, 71, 67, 0,
+		72, 76, 81, 0, 79, 76, 74, 72, 69, 72, 0, 76, 74, 72, 69, 0,
+		67, 71, 76, 74, 0, 71, 68, 71, 72, 76, 74, 71, 69, 0, 64, 0,
+	]
+	const CHORDS := [
+		[45, 57, 60, 64], [41, 57, 60, 65], [38, 53, 57, 62], [43, 55, 59, 62],
+		[48, 55, 60, 64], [41, 53, 57, 60], [40, 56, 59, 64], [45, 57, 60, 64],
+	]
+	const ARPEGGIO := [1, 2, 3, 2, 1, 3, 2, 3]
+	var samples := PackedByteArray()
+	var frame_count := STEP_FRAMES * MELODY.size()
+	samples.resize(frame_count * 2)
+	for step in range(MELODY.size()):
+		var beat := step % 8
+		var chord: Array = CHORDS[floori(step / 8.0)]
+		var melody_hz := 440.0 * pow(2.0, (MELODY[step] - 69) / 12.0)
+		var chord_hz := 440.0 * pow(2.0, (chord[ARPEGGIO[beat]] - 69) / 12.0)
+		var bass_hz := 440.0 * pow(2.0, (chord[0] - 69) / 12.0)
+		for frame in range(STEP_FRAMES):
+			var time := float(frame) / SAMPLE_RATE
+			var envelope := smoothstep(0.0, 0.012, time) * (1.0 - smoothstep(0.16, 0.249, time))
+			var melody := 0.0
+			if MELODY[step] != 0:
+				var angle := TAU * melody_hz * time
+				melody = (sin(angle) + sin(angle * 3.0) * 0.16) * 0.31 * exp(-7.0 * time)
+			var backing := sin(TAU * chord_hz * time) * 0.24 * exp(-12.0 * time)
+			var bass := sin(TAU * bass_hz * time) * (0.36 if beat % 4 == 0 else 0.11)
+			samples.encode_s16((step * STEP_FRAMES + frame) * 2,
+				roundi((melody + backing + bass) * envelope * 32767.0))
+	var stream := AudioStreamWAV.new()
+	stream.format = AudioStreamWAV.FORMAT_16_BITS
+	stream.mix_rate = SAMPLE_RATE
+	stream.data = samples
+	stream.loop_end = frame_count
+	stream.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	return stream
+
+
+func _make_combat_sound(impact: bool) -> AudioStreamWAV:
+	const SAMPLE_RATE := 24000
+	var duration := 0.34 if impact else 0.17
+	var attack_time := 0.0012 if impact else 0.003
+	var frames := roundi(duration * SAMPLE_RATE)
+	var samples := PackedByteArray()
+	samples.resize(frames * 2)
+	var noise := RandomNumberGenerator.new()
+	noise.seed = 42
+	for frame in range(frames):
+		var time := float(frame) / SAMPLE_RATE
+		var envelope := minf(time / attack_time, 1.0) * (1.0 - smoothstep(duration * 0.7, duration, time))
+		var signal_value: float
+		if impact:
+			var thump := sin(TAU * (94.0 * time + 2.5 * (1.0 - exp(-31.0 * time)))) * exp(-23.0 * time)
+			var body := sin(TAU * 218.0 * time) * exp(-38.0 * time)
+			var ring := sin(TAU * 2260.0 * time) * exp(-17.0 * time)
+			var overtones := sin(TAU * 3890.0 * time) * exp(-25.0 * time) + sin(TAU * 5880.0 * time) * exp(-52.0 * time)
+			var crack := noise.randf_range(-1.0, 1.0) * exp(-165.0 * time)
+			signal_value = thump * 0.64 + body * 0.27 + ring * 0.30 + overtones * 0.08 + crack * 0.28
+			signal_value = tanh(signal_value * 1.25)
+		else:
+			var bell := sin(TAU * 1710.0 * time)
+			var overtone := sin(TAU * 3421.0 * time) * exp(-21.0 * time)
+			signal_value = (bell * 0.65 + overtone * 0.24) * exp(-16.0 * time)
+		samples.encode_s16(frame * 2, roundi(clampf(signal_value * envelope, -1.0, 1.0) * 32767.0))
+	var stream := AudioStreamWAV.new()
+	stream.format = AudioStreamWAV.FORMAT_16_BITS
+	stream.mix_rate = SAMPLE_RATE
+	stream.data = samples
+	return stream
 
 
 func _unhandled_key_input(event: InputEvent) -> void:
@@ -132,20 +221,36 @@ func _unhandled_key_input(event: InputEvent) -> void:
 			if phase == Phase.RUNNING and player_y == GROUND_Y and vertical_speed == 0.0 and slide_left <= 0.0:
 				slide_left = SLIDE_TIME
 		KEY_SPACE:
-			if phase == Phase.RUNNING and recovery_left <= 0.0:
-				for threat in threats:
-					if threat.kind != Threat.ENEMY or threat.get("passed", false):
-						continue
-					var arrival := _enemy_arrival(threat)
-					if not threat.get("red", false) and arrival > 0.0 and arrival <= PARRY_TIME:
-						parry_target = threat
-						parry_left = PARRY_TIME
-						recovery_left = PARRY_RECOVERY
-					break
+			if phase == Phase.RUNNING:
+				_try_parry()
+
+
+func _try_parry() -> void:
+	for threat in threats:
+		if threat.kind != Threat.ENEMY or threat.get("passed", false):
+			continue
+		if threat.get("red", false):
+			return
+		if threat.get("parry_attempted", false):
+			parry_left = 0.0
+			parry_target = {}
+			_signal_action("MISTIMED!", Color("#ffac8b"))
+			return
+		threat.parry_attempted = true
+		var arrival := _enemy_arrival(threat)
+		if arrival > 0.0 and arrival <= PARRY_TIME:
+			parry_target = threat
+			parry_left = PARRY_TIME
+		else:
+			_signal_action("TOO EARLY!", Color("#ffac8b"))
+		return
 
 
 func _start() -> void:
 	phase = Phase.RUNNING
+	music_audio.play()
+	cue_audio.stop()
+	impact_audio.stop()
 	threats.clear()
 	next_enemy_delay = 0.0
 	launched_enemies.clear()
@@ -157,7 +262,7 @@ func _start() -> void:
 	scroll = 0.0
 	smoke_gap = START_GAP
 	spawn_in = 0.25
-	wave = 0
+	encounter_bag.clear()
 	boss_at = BOSS_INTERVAL
 	boss_hp = 0
 	boss_misses = 0
@@ -168,7 +273,6 @@ func _start() -> void:
 	boss_clear_left = 0.0
 	parry_left = 0.0
 	parry_target = {}
-	recovery_left = 0.0
 	flash_left = 0.0
 	feedback_left = 0.0
 	parries = 0
@@ -194,7 +298,6 @@ func _advance(delta: float) -> void:
 	slide_left = maxf(0.0, slide_left - delta)
 	flash_left = maxf(0.0, flash_left - delta)
 	feedback_left = maxf(0.0, feedback_left - delta)
-	recovery_left = maxf(0.0, recovery_left - delta)
 	speed = move_toward(speed, CRUISE, (22.0 if speed > CRUISE else 30.0) * delta)
 	if boss_clear_left > 0.0:
 		smoke_gap = minf(maxf(smoke_gap, BOSS_CLEAR_SMOKE_GAP), smoke_gap + BOSS_SMOKE_STEP_SPEED * delta)
@@ -247,19 +350,22 @@ func _advance(delta: float) -> void:
 						smoke_gap = minf(MAX_SMOKE_GAP, smoke_gap + PARRY_GAP_BONUS)
 					parry_left = 0.0
 					parry_target = {}
-					recovery_left = 0.0
 					flash_left = PARRY_IMPACT_TIME
 					parry_impact_at = Vector2(STRIKE_X + 5.0, impact_y - (9.0 if slide_left > 0.0 else 20.0)).round()
 					var remaining_hits := int(threat.get("hits_left", 1)) - 1
+					var reflects_orb: bool = threat.get("boss_attack", BossAttack.NONE) == BossAttack.ORB
+					impact_audio.pitch_scale = 1.0 if remaining_hits == 0 and not reflects_orb else 0.84
+					impact_audio.play()
 					if remaining_hits > 0:
 						threat.hits_left = remaining_hits
 						threat.next_hit = COMBO_BEAT - (delta - impact_time)
 						threat.x = STRIKE_X
 						threat.erase("cue_shown")
+						threat.erase("parry_attempted")
 						leading_enemy_x = STRIKE_X
 						_signal_action("PARRY!", Color("#90fae1"))
 						continue
-					if threat.get("boss_attack", BossAttack.NONE) == BossAttack.ORB:
+					if reflects_orb:
 						boss_reflect_left = BOSS_REFLECT_TIME
 						_signal_action("REFLECT!", Color("#90fae1"))
 					else:
@@ -280,6 +386,11 @@ func _advance(delta: float) -> void:
 			if threat.get("boss_attack", BossAttack.NONE) != BossAttack.NONE:
 				expired.append(threat)
 				continue
+			if red:
+				# Use the actual jump trajectory, including jumps made before the cue.
+				var landing_time := (-previous_velocity + sqrt(previous_velocity * previous_velocity
+					+ 2.0 * GRAVITY * (GROUND_Y - previous_y))) / GRAVITY
+				next_enemy_delay = maxf(next_enemy_delay, landing_time + POST_DODGE_GAP)
 			if threat.get("total_hits", 1) > 1:
 				next_enemy_delay = impact_time + POST_COMBO_GAP
 			threat.erase("next_hit")
@@ -310,6 +421,7 @@ func _advance(delta: float) -> void:
 		parry_target = {}
 	if smoke_gap <= 0.0 and (boss_hp == 0 or boss_misses >= BOSS_MISS_LIMIT):
 		phase = Phase.CAUGHT
+		music_audio.stop()
 		if int(distance) > best:
 			best = int(distance)
 			var save := ConfigFile.new()
@@ -361,9 +473,14 @@ func _advance_encounter(delta: float) -> void:
 
 
 func _spawn_wave() -> void:
-	# Preserve the breather where an obstacle used to spawn.
-	if wave % 3 == 1:
-		wave += 1
+	if encounter_bag.is_empty():
+		encounter_bag.assign([
+			Encounter.REST, Encounter.REST, Encounter.DODGE, Encounter.DODGE,
+			Encounter.SINGLE, Encounter.SINGLE, Encounter.DOUBLE, Encounter.TRIPLE,
+		])
+		encounter_bag.shuffle()
+	var encounter: int = encounter_bag.pop_back()
+	if encounter == Encounter.REST:
 		return
 	var spawn_x := 507.0
 	var approach := speed + 58.0
@@ -375,17 +492,18 @@ func _spawn_wave() -> void:
 		var threat_speed := float(threat.get("approach_speed", approach))
 		var remaining := float(threat.get("next_hit", (float(threat.x) - STRIKE_X) / threat_speed))
 		var hits := int(threat.get("hits_left", 1))
-		earliest_arrival = maxf(earliest_arrival, remaining) + (hits - 1) * COMBO_BEAT + POST_COMBO_GAP
+		var gap := POST_COMBO_GAP if threat.get("total_hits", 1) > 1 else STANDARD_ENEMY_GAP
+		if threat.get("red", false):
+			gap = 2.0 * JUMP_SPEED / GRAVITY - JUMP_CUE_TIME + POST_DODGE_GAP
+		earliest_arrival = maxf(earliest_arrival, remaining) + (hits - 1) * COMBO_BEAT + gap
 	spawn_x = maxf(spawn_x, STRIKE_X + earliest_arrival * approach)
-	# Start with a gold strike, then introduce the red jump cue.
-	var red := wave % 3 == 2
+	var red := encounter == Encounter.DODGE
 	var hits := 1
-	if wave % 6 == 3:
+	if encounter == Encounter.DOUBLE:
 		hits = 2
-	elif wave > 0 and wave % 6 == 0:
+	elif encounter == Encounter.TRIPLE:
 		hits = 3
 	threats.append({"x": spawn_x, "kind": Threat.ENEMY, "red": red, "hits_left": hits, "total_hits": hits})
-	wave += 1
 
 
 func _stumble(enemy: bool) -> void:
@@ -551,6 +669,8 @@ func _update_attack_cue(delta: float) -> void:
 		if not threat.get("cue_shown", false) and _enemy_arrival(threat) <= lead:
 			threat.cue_shown = true
 			threat.cue_flash_left = PARRY_CUE_BURST_TIME
+			cue_audio.pitch_scale = 0.76 if threat.get("red", false) else 1.0
+			cue_audio.play()
 		else:
 			threat.cue_flash_left = maxf(0.0, float(threat.get("cue_flash_left", 0.0)) - delta)
 		break
@@ -766,8 +886,7 @@ func _draw_hud() -> void:
 	_label("PARRIES %02d" % parries, Vector2(136, 25), 12, Color("#bce3db"))
 	_draw_position_line()
 	_label("UP  JUMP   /   DOWN  SLIDE", Vector2(15, 259), 11, Color("#d8cfe3"))
-	var readiness := Color("#95f1dd") if recovery_left <= 0.0 else Color("#817d99")
-	_label("SPACE   PARRY", Vector2(187, 259), 11, readiness)
+	_label("SPACE   PARRY", Vector2(187, 259), 11, Color("#95f1dd"))
 	var display_speed := roundi(speed) if boss_hp == 0 and boss_clear_left <= 0.0 else 0
 	_label("SPEED %3d" % display_speed, Vector2(393, 259), 11, Color("#e5c89d"))
 
